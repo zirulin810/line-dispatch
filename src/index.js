@@ -7,6 +7,8 @@
 // 誰能用：不在名單上的人加好友（或第一次傳訊息）時通知管理者，由管理者按鈕開放網站或忽略。
 // 只用私訊：被拉進群組或多人聊天室就自己退出。
 // 「改好了」只有一個來源：workflow 等 Cloudflare 預覽部署好之後，在 issue 留的那則回報。
+// 什麼時候去讀那則回報：workflow 的 job 結束時 GitHub 送來的 check_run（completed）。
+// 不聽 issue_comment：github-actions[bot] 用 GITHUB_TOKEN 留的言，GitHub 不會送 webhook。
 //
 // 流程細節與部署步驟見 README.md。
 
@@ -18,16 +20,13 @@ import { msg } from "./messages.js";
 
 // GitHub 與 Cloudflare 的時鐘可能差一點，比對「這一輪之後才發生」時放寬 30 秒
 const CLOCK_SKEW_MS = 30_000;
-// 一輪開始後這麼久還沒收到 workflow 的回報，排程就直接去 GitHub 讀留言對帳（webhook 漏接時的保險）
-const RECONCILE_AFTER_MS = 5 * 60_000;
 const WORKFLOW_BOT = "github-actions[bot]";
+// 網站 repo 的 line-request.yml 裡唯一的 job id；它結束時回報留言一定已經留好了
+const WORKFLOW_JOB = "edit";
 
 export default {
   async fetch(request, env, ctx) {
     return handleFetch(request, env, makeDeps(env), ctx);
-  },
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(handleScheduled(env, makeDeps(env)));
   },
 };
 
@@ -329,14 +328,11 @@ export async function handleGithubEvent(event, payload, env, deps) {
   const site = siteByRepo(env, payload.repository?.full_name);
   if (!site) return; // 不是設定表裡的網站
 
-  if (event === "issue_comment" && payload.action === "created") {
-    if (payload.comment?.user?.login !== WORKFLOW_BOT) return;
-    const marker = parseMarker(payload.comment.body);
-    if (!marker) return;
-    const req = await st.getRequest(site.id, payload.issue.number);
-    if (!req || req.state !== "open" || !inThisRound(req, payload.comment.created_at)) return;
-    await onWorkflowReport(req, site, marker, payload.comment.created_at, env, deps);
-    await st.putRequest(req);
+  // line-request workflow 的 job 結束：回報留言已經留好，去讀
+  if (event === "check_run" && payload.action === "completed") {
+    const run = payload.check_run;
+    if (run?.app?.slug !== "github-actions" || run?.name !== WORKFLOW_JOB) return;
+    await collectReports(site, env, deps);
     return;
   }
 
@@ -409,14 +405,21 @@ function withCancel(req, site, lead) {
 
 const hasPreview = (req) => Boolean(req.readyRoundId && req.pr);
 
-// ── 排程：補做漏接的回報 ─────────────────────────────────
+// ── 讀 workflow 的回報 ─────────────────────────────────
 
-export async function handleScheduled(env, deps) {
-  for (const req of await deps.st.listOpenRequests()) {
+// check_run 帶不出是哪個 issue，所以把這個網站還在等回報的件都看一遍：有這一輪的回報就通知，還沒有就跳過
+async function collectReports(site, env, deps) {
+  const waiting = (await deps.st.listOpenRequests()).filter(
+    (req) => req.site === site.id && req.round.status === "working" && !req.round.notified,
+  );
+  for (const req of waiting) {
     try {
-      await reconcile(req, env, deps);
+      const latest = await latestReport(req, site, deps);
+      if (!latest) continue; // 這件的 workflow 還沒跑完
+      await onWorkflowReport(req, site, latest.marker, latest.createdAt, env, deps);
+      await deps.st.putRequest(req);
     } catch (err) {
-      console.error(`排程處理 ${req.site} #${req.issue} 失敗：${err?.stack ?? err}`);
+      console.error(`讀取 ${req.site} #${req.issue} 的回報失敗：${err?.stack ?? err}`);
     }
   }
 }
@@ -430,18 +433,4 @@ async function latestReport(req, site, deps) {
     .map((c) => ({ marker: parseMarker(c.body), createdAt: c.created_at }))
     .filter((x) => x.marker)
     .at(-1);
-}
-
-// GitHub 的 webhook 偶爾會漏送或送失敗；超過時間還沒收到回報，就以 GitHub 上的留言為準補做。
-async function reconcile(req, env, deps) {
-  const r = req.round;
-  if (r.notified || r.status !== "working") return;
-  if (deps.now() - r.startedAt <= RECONCILE_AFTER_MS) return;
-  const site = siteById(env, req.site);
-  if (!site) return;
-
-  const latest = await latestReport(req, site, deps);
-  if (!latest) return; // workflow 還在跑
-  await onWorkflowReport(req, site, latest.marker, latest.createdAt, env, deps);
-  await deps.st.putRequest(req);
 }

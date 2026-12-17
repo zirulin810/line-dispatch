@@ -45,7 +45,12 @@ export function makeEnv() {
 }
 
 // 記錄所有對外呼叫，依網址回假資料
-export function fakeFetch({ nextIssue = 7, mergeOk = true, closedIssues = [], deletedIssues = [], issueComments = {} } = {}) {
+// issueComments：{ issue 編號: 留言陣列 }，測試中途可以直接改（t.issueComments）
+// failComments／throwComments：讀這些 issue 的留言時回 500／直接丟錯（模擬 GitHub API 出錯）
+export function fakeFetch({
+  nextIssue = 7, mergeOk = true, closedIssues = [], deletedIssues = [], issueComments = {},
+  failComments = [], throwComments = [],
+} = {}) {
   const calls = [];
   const impl = async (url, init = {}) => {
     const method = init.method ?? "GET";
@@ -59,6 +64,8 @@ export function fakeFetch({ nextIssue = 7, mergeOk = true, closedIssues = [], de
     if (profile) return json({ displayName: names[profile[1]] ?? "某人" });
     if (u.endsWith("/issues") && method === "POST") return json({ number: nextIssue++ }, 201);
     const commentList = method === "GET" && /\/issues\/(\d+)\/comments\?/.exec(u);
+    if (commentList && throwComments.includes(Number(commentList[1]))) throw new Error("network down");
+    if (commentList && failComments.includes(Number(commentList[1]))) return json({ message: "Server Error" }, 500);
     if (commentList) return json(issueComments[commentList[1]] ?? []);
     const issueGet = method === "GET" && /\/issues\/(\d+)$/.exec(u);
     if (issueGet && deletedIssues.includes(Number(issueGet[1]))) return json({ message: "Not Found" }, 404);
@@ -71,13 +78,15 @@ export function fakeFetch({ nextIssue = 7, mergeOk = true, closedIssues = [], de
 
 export function setup(opts = {}) {
   const env = makeEnv();
-  const f = fakeFetch(opts);
+  const issueComments = opts.issueComments ?? {};
+  const f = fakeFetch({ ...opts, issueComments });
   let clock = opts.now ?? Date.parse("2026-09-28T10:00:00Z");
   const deps = makeDeps(env, f.impl, () => clock);
   const t = {
     env,
     deps,
     calls: f.calls,
+    issueComments, // GitHub 上各 issue 的留言（假資料），可中途增減
     setNow: (v) => (clock = v),
     clearCalls: () => (f.calls.length = 0),
     async line(events, { signature } = {}) {
@@ -89,7 +98,8 @@ export function setup(opts = {}) {
         deps,
       );
     },
-    async github(event, payload, { signature, repo = REPO } = {}) {
+    async github(event, payload, { signature, repo } = {}) {
+      repo ??= REPO;
       const body = JSON.stringify({ repository: { full_name: repo }, ...payload });
       const sig = signature ?? (await signGithub(env.GITHUB_WEBHOOK_SECRET, body));
       return handleFetch(
@@ -101,6 +111,19 @@ export function setup(opts = {}) {
         env,
         deps,
       );
+    },
+    // workflow 在 issue 留下回報留言（只寫進假的 GitHub，不送 webhook）
+    postComment(issue, body, createdAt, login = "github-actions[bot]") {
+      (issueComments[issue] ??= []).push(botComment(body, createdAt, login));
+    },
+    // workflow 的 edit job 跑完：GitHub 送 check_run completed
+    jobDone(opts = {}) {
+      return this.github("check_run", jobCompleted(opts), { repo: opts.repo });
+    },
+    // 留回報＋job 跑完，一次做完（最常見的情境）
+    async report(issue, body, createdAt, opts = {}) {
+      this.postComment(issue, body, createdAt);
+      return this.jobDone(opts);
     },
     // 讓某人通過審核（直接寫 KV，省得每個測試都走一遍審核流程）
     async approve(userId, name = "阿姨") {
@@ -140,6 +163,19 @@ export const workflowComment = (issue, body, createdAt, login = "github-actions[
   action: "created",
   issue: { number: issue },
   comment: { user: { login }, body, created_at: createdAt },
+});
+
+// GitHub 留言 API 回傳的一則留言
+export const botComment = (body, createdAt, login = "github-actions[bot]") => ({
+  user: { login }, body, created_at: createdAt,
+});
+
+// check_run webhook 的 payload（預設：line-request.yml 的 edit job 成功跑完）
+export const jobCompleted = ({
+  action = "completed", name = "edit", slug = "github-actions", conclusion = "success",
+} = {}) => ({
+  action,
+  check_run: { name, app: { slug }, status: "completed", conclusion },
 });
 
 export const readyBody = (pr, issue, summary = "把關於我們的營業時間改成週日公休。",

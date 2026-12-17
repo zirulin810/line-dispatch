@@ -23,7 +23,7 @@
 - **好友審核**：新好友要等管理者在 LINE 上按鈕開放才能使用
 - **只有提出者能上線**：別人（包括管理者）不能替他按［上線］
 - **簽章驗證**：LINE 和 GitHub 的 webhook 都會驗 HMAC 簽章
-- **漏接補救**：每 5 分鐘排程對帳，GitHub webhook 漏送時直接讀 issue 留言補發通知
+- **跑完就通知**：workflow 的 job 一結束就去讀 issue 留言的回報，不必等排程
 - **不用架伺服器**：閘道跑在 Cloudflare Worker，改網站跑在 GitHub Actions
 
 ## 技術

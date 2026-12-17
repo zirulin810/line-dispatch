@@ -2,10 +2,6 @@ name = "line-dispatch"
 main = "src/index.js"
 compatibility_date = "2026-09-01"
 
-# 每 5 分鐘對帳一次：webhook 漏接時，以 GitHub 上的回報補做通知
-[triggers]
-crons = ["*/5 * * * *"]
-
 # 成員審核狀態與件的狀態（誰的件、PR 編號、這一輪進度）。id 在首次設定時用 `npx wrangler kv namespace create STATE` 產生後填入
 [[kv_namespaces]]
 binding = "STATE"
@@ -17,7 +13,7 @@ ISSUE_LABEL = "line-request"
 # 網站設定表：要開放新網站時在這裡加一筆（說明見 src/sites.js），
 # 並在該網站的 repo 裝上 line-request workflow 與 CLAUDE.md 守則。
 SITES = [
-  { id = "dongguang", name = "東光網站", repo = "dongguang-medical/dongguang-medical.github.io", pagesProject = "dongguang-medical-edit-preview" },
+  { id = "dongguang", name = "東光網站", repo = "dongguang-medical/dongguang-medical.github.io", pagesProject = "dongguang-medical" },
 ]
 
 # 以下用 `npx wrangler secret put <名稱>` 設定，不寫在這裡：

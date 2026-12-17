@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handleFetch, handleScheduled, makeDeps, parseMarker, previewUrlFor } from "../src/index.js";
+import { handleFetch, makeDeps, parseMarker, previewUrlFor } from "../src/index.js";
 import { signLine } from "../src/crypto.js";
 import {
   ADMIN, STAFF, STRANGER, SITE, REPO,
-  makeEnv, setup, textEvent, followEvent, postbackEvent, groupEvent, workflowComment, readyBody,
+  makeEnv, setup, textEvent, followEvent, postbackEvent, groupEvent, workflowComment, readyBody, jobCompleted,
   pushes, replies, replyText, ghCalls, createdIssues, comments, merges,
 } from "./helpers.js";
 
@@ -16,7 +16,7 @@ const decide = (a, round, n = 7) => `a=${a}&s=${SITE.id}&n=${n}&r=${round}`;
 async function readyRequest(t, { requester = STAFF } = {}) {
   if (requester !== ADMIN) await t.approve(requester);
   await t.line([textEvent(requester, "營業時間改成週日公休")]);
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)));
+  await t.report(7, readyBody(12, 7), iso(T0 + 60_000));
   return (await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.id;
 }
 
@@ -38,7 +38,7 @@ test("LINE 沒帶簽章 → 401", async () => {
 
 test("GitHub 簽章不符 → 401，什麼都不做", async () => {
   const t = setup();
-  const res = await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0)), { signature: "sha256=00" });
+  const res = await t.github("check_run", jobCompleted(), { signature: "sha256=00" });
   assert.equal(res.status, 401);
   assert.equal(t.calls.length, 0);
 });
@@ -217,7 +217,7 @@ test("workflow 回報改好 → 只推給提出者（含按鈕），管理者不
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)));
+  await t.report(7, readyBody(12, 7), iso(T0 + 60_000));
   const [toStaff] = pushes(t.calls, STAFF);
   const [text, buttons] = toStaff.body.messages;
   assert.match(text.text, /範例網站 #7 改好了/);
@@ -228,33 +228,69 @@ test("workflow 回報改好 → 只推給提出者（含按鈕），管理者不
   assert.equal(pushes(t.calls, ADMIN).length, 0);
 });
 
-test("同一則回報重送 → 只通知一次", async () => {
+test("check_run 重送（同一個 job 跑完送兩次）→ 只通知一次", async () => {
   const t = setup();
   await readyRequest(t);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)));
+  await t.jobDone();
   assert.equal(pushes(t.calls).length, 0);
 });
 
-test("別的 repo 或別人假冒的回報 → 不理", async () => {
+test("別的 repo 的 check_run → 不理，也不去讀留言", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
+  t.postComment(7, readyBody(12, 7), iso(T0 + 60_000));
+  t.clearCalls();
+  await t.jobDone({ repo: "someone/else" });
+  assert.equal(ghCalls(t.calls, "GET", "/comments").length, 0);
+  assert.equal(pushes(t.calls).length, 0);
+});
+
+test("不是 github-actions[bot] 留的回報 → 不理，只認 bot 的", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.line([textEvent(STAFF, "那個字改大一點")]);
+  t.clearCalls();
+  t.postComment(7, readyBody(12, 7), iso(T0 + 60_000), "someone");
+  await t.jobDone();
+  assert.equal(pushes(t.calls).length, 0);
+  assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.status, "working");
+
+  t.postComment(7, "<!-- line-request:status=question -->\n請問是哪一頁？", iso(T0 + 2 * 60_000));
+  t.postComment(7, readyBody(13, 7), iso(T0 + 3 * 60_000), "someone"); // 比 bot 的新，但不算
+  await t.jobDone();
+  assert.match(pushes(t.calls, STAFF)[0].body.messages[0].text, /哪一頁/);
+});
+
+test("這一輪有多則 bot 回報 → 以最新一則為準", async () => {
   const t = setup();
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)), { repo: "someone/else" });
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000), "someone"));
-  assert.equal(pushes(t.calls).length, 0);
+  t.postComment(7, "<!-- line-request:status=question -->\n請問是哪一頁？", iso(T0 + 60_000));
+  t.postComment(7, "沒有標記的一般留言", iso(T0 + 90_000));
+  t.postComment(7, readyBody(12, 7), iso(T0 + 2 * 60_000));
+  await t.jobDone();
+  const msgs = pushes(t.calls, STAFF);
+  assert.equal(msgs.length, 1);
+  assert.match(msgs[0].body.messages[0].text, /範例網站 #7 改好了/);
 });
 
 test("上一輪的舊回報不算這一輪", async () => {
   const t = setup();
-  await readyRequest(t);
+  await readyRequest(t); // 第一輪的回報（T0+1 分）留在 issue 上
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "字再大一點")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)));
+  await t.jobDone();
   assert.equal(pushes(t.calls).length, 0);
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7, "字放大了"), iso(T0 + 11 * 60_000)));
+  assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.status, "working");
+  // 這一輪開始前 30 秒內的回報仍算這一輪（時鐘誤差）；更早的不算
+  t.postComment(7, readyBody(12, 7, "太早了"), iso(T0 + 10 * 60_000 - 31_000));
+  await t.jobDone();
+  assert.equal(pushes(t.calls).length, 0);
+  await t.report(7, readyBody(12, 7, "字放大了"), iso(T0 + 10 * 60_000 - 20_000));
   assert.match(pushes(t.calls, STAFF)[0].body.messages[0].text, /字放大了/);
 });
 
@@ -263,7 +299,7 @@ test("workflow 反問 → 推給提出者", async () => {
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "那個字改大一點")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n請問是哪一頁？", iso(T0 + 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n請問是哪一頁？", iso(T0 + 60_000));
   assert.match(pushes(t.calls, STAFF)[0].body.messages[0].text, /哪一頁/);
   assert.equal(pushes(t.calls, ADMIN).length, 0);
 });
@@ -274,9 +310,109 @@ test("workflow 失敗 → 通知提出者與管理者", async () => {
   await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
   t.clearCalls();
   const body = "<!-- line-request:status=error -->\n沒有完成\n\n執行紀錄：https://github.com/x/actions/runs/1";
-  await t.github("issue_comment", workflowComment(7, body, iso(T0 + 60_000)));
+  await t.report(7, body, iso(T0 + 60_000), { conclusion: "failure" }); // job 失敗也照樣去讀回報
   assert.equal(pushes(t.calls, STAFF).length, 1);
   assert.match(pushes(t.calls, ADMIN)[0].body.messages[0].text, /範例網站 #7 執行失敗[\s\S]*actions\/runs\/1/);
+});
+
+// ── 觸發條件：只認 edit job 跑完的 check_run ──
+
+test("job 被略過（skipped）、沒有新回報 → 有去讀留言，但什麼都不通知", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
+  t.clearCalls();
+  await t.jobDone({ conclusion: "skipped" });
+  assert.equal(ghCalls(t.calls, "GET", "/issues/7/comments").length, 1);
+  assert.equal(pushes(t.calls).length, 0);
+  assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.status, "working");
+});
+
+test("不是 edit job 跑完的 check_run → 不理，也不去讀留言", async () => {
+  const cases = [
+    ["別的 app（Cloudflare Pages）", { slug: "cloudflare-workers-and-pages" }],
+    ["別的 job 名稱", { name: "build" }],
+    ["created（剛開始跑）", { action: "created" }],
+    ["rerequested", { action: "rerequested" }],
+  ];
+  for (const [label, opts] of cases) {
+    const t = setup();
+    await t.approve(STAFF);
+    await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
+    t.postComment(7, readyBody(12, 7), iso(T0 + 60_000));
+    t.clearCalls();
+    await t.jobDone(opts);
+    assert.equal(ghCalls(t.calls, "GET", "/comments").length, 0, label);
+    assert.equal(pushes(t.calls).length, 0, label);
+    assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.notified, false, label);
+  }
+});
+
+test("issue_comment webhook 不再處理：就算是有效的 bot 回報也不通知", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
+  t.clearCalls();
+  const res = await t.github("issue_comment", workflowComment(7, readyBody(12, 7), iso(T0 + 60_000)));
+  assert.equal(res.status, 200);
+  assert.equal(ghCalls(t.calls, "GET", "/comments").length, 0);
+  assert.equal(pushes(t.calls).length, 0);
+  assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.status, "working");
+});
+
+test("同時有兩件在等，這次只有一件有回報 → 只通知那一件；另一件之後有回報再通知", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.approve(STRANGER, "路人");
+  await t.line([textEvent(STAFF, "營業時間改成週日公休")]); // #7
+  await t.line([textEvent(STRANGER, "電話改成 06-1234567")]); // #8
+  t.clearCalls();
+
+  await t.report(8, readyBody(13, 8, "電話改好了"), iso(T0 + 60_000));
+  assert.equal(pushes(t.calls, STAFF).length, 0);
+  assert.match(pushes(t.calls, STRANGER)[0].body.messages[0].text, /範例網站 #8 改好了[\s\S]*電話改好了/);
+  const r7 = await t.env.STATE.get(`req:${SITE.id}:7`, "json");
+  assert.equal(r7.round.status, "working");
+  assert.equal(r7.round.notified, false);
+
+  t.clearCalls();
+  await t.report(7, readyBody(12, 7), iso(T0 + 2 * 60_000));
+  assert.match(pushes(t.calls, STAFF)[0].body.messages[0].text, /範例網站 #7 改好了/);
+  assert.equal(pushes(t.calls, STRANGER).length, 0); // #8 已通知過，不重複
+});
+
+test("讀某一件的留言時 GitHub 出錯 → 不影響其他件的通知", async () => {
+  for (const opt of ["failComments", "throwComments"]) {
+    const t = setup({ [opt]: [7] });
+    await t.approve(STAFF);
+    await t.approve(STRANGER, "路人");
+    await t.line([textEvent(STAFF, "營業時間改成週日公休")]); // #7（讀留言會出錯）
+    await t.line([textEvent(STRANGER, "電話改成 06-1234567")]); // #8
+    t.postComment(7, readyBody(12, 7), iso(T0 + 60_000));
+    t.postComment(8, readyBody(13, 8), iso(T0 + 60_000));
+    t.clearCalls();
+    const res = await t.jobDone();
+    assert.equal(res.status, 200, opt);
+    assert.equal(pushes(t.calls, STAFF).length, 0, opt);
+    assert.equal(pushes(t.calls, STRANGER).length, 1, opt);
+  }
+});
+
+test("已結案的件、別的網站的件不會被掃到", async () => {
+  const t = setup();
+  await t.approve(STAFF);
+  await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
+  // 別的網站還在等回報的件（同一個 issue 編號也不能混）
+  await t.env.STATE.put("req:othersite:7", JSON.stringify({
+    site: "othersite", issue: 7, userId: STRANGER, name: "路人", state: "open", pr: null, branch: "line/7",
+    round: { id: "x", startedAt: T0, status: "working", readyAt: null, summary: null, previewUrl: null, notified: false },
+  }));
+  await t.github("issues", { action: "closed", issue: { number: 7 } });
+  t.postComment(7, readyBody(12, 7), iso(T0 + 60_000));
+  t.clearCalls();
+  await t.jobDone();
+  assert.equal(ghCalls(t.calls, "GET", "/comments").length, 0);
+  assert.equal(pushes(t.calls).length, 0);
 });
 
 // ── 上線權限 ──
@@ -377,7 +513,7 @@ async function cancelRequested(t) {
   await readyRequest(t);
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "算了，不用改了")]);
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 11 * 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 11 * 60_000));
   return (await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.id;
 }
 
@@ -387,7 +523,7 @@ test("提出者說不做了（已有預覽）→ 只傳「要取消嗎」文字�
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "算了，不用改了")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 11 * 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 11 * 60_000));
   const msgs = pushes(t.calls, STAFF)[0].body.messages;
   assert.equal(msgs.length, 1);
   assert.equal(msgs[0].type, "text"); // 不附按鈕
@@ -402,7 +538,7 @@ test("提出者說不做了（還沒有任何修改）→ 「要取消嗎」＋�
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "算了")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 60_000));
   const msgs = pushes(t.calls, STAFF)[0].body.messages;
   assert.equal(msgs.length, 1);
   assert.match(msgs[0].template.text, /要取消範例網站 #7 嗎？/);
@@ -443,7 +579,7 @@ test("取消按鈕只有提出者按得動", async () => {
   await readyRequest(t);
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "算了")]);
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 11 * 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 11 * 60_000));
   const round = (await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.id;
   t.clearCalls();
   for (const who of [ADMIN, STRANGER]) {
@@ -457,10 +593,10 @@ test("反問之後說算了 → 一樣能確認取消並結案", async () => {
   const t = setup();
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "那個字改大一點")]);
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000));
   t.setNow(T0 + 5 * 60_000);
   await t.line([textEvent(STAFF, "算了不用了")]);
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 6 * 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 6 * 60_000));
   const round = (await t.env.STATE.get(`req:${SITE.id}:7`, "json")).round.id;
   t.clearCalls();
   await t.line([postbackEvent(STAFF, `a=cancel&s=${SITE.id}&n=7&r=${round}`)]);
@@ -480,7 +616,7 @@ test("還沒有任何修改時，反問、沒有要改的、失敗的通知只�
     await t.approve(STAFF);
     await t.line([textEvent(STAFF, "把網頁 icon 放大")]);
     t.clearCalls();
-    await t.github("issue_comment", workflowComment(7, body, iso(T0 + 60_000)));
+    await t.report(7, body, iso(T0 + 60_000));
     const msgs = pushes(t.calls, STAFF)[0].body.messages;
     assert.deepEqual(msgs.at(-1).template.actions.map((a) => a.label), ["取消這件"], status);
     const btn = msgs.at(-1).template.actions[0];
@@ -503,7 +639,7 @@ test("預覽出來後又傳訊息、Claude 回「沒有要改的」→ 不附按
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "顏色沒問題，直接上線")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=nochange -->\n可以直接上線。", iso(T0 + 11 * 60_000)));
+  await t.report(7, "<!-- line-request:status=nochange -->\n可以直接上線。", iso(T0 + 11 * 60_000));
   const msgs = pushes(t.calls, STAFF)[0].body.messages;
   assert.deepEqual(msgs.map((m) => m.type), ["text"]);
   t.clearCalls();
@@ -519,7 +655,7 @@ test("Claude 反問或對方說不做了之後，舊的［上線］也照樣能�
     const data = oldApproveData(t);
     t.setNow(T0 + 10 * 60_000);
     await t.line([textEvent(STAFF, "字體顏色有點跑掉？")]);
-    await t.github("issue_comment", workflowComment(7, body, iso(T0 + 11 * 60_000)));
+    await t.report(7, body, iso(T0 + 11 * 60_000));
     t.clearCalls();
     await t.line([postbackEvent(STAFF, data)]);
     assert.equal(merges(t.calls).length, 1, body);
@@ -533,7 +669,7 @@ test("出現更新的預覽後 → 舊的［上線］失效，新的才能按", 
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "字再大一點")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, readyBody(12, 7, "字放大了"), iso(T0 + 11 * 60_000)));
+  await t.report(7, readyBody(12, 7, "字放大了"), iso(T0 + 11 * 60_000));
   const newData = oldApproveData(t);
   t.clearCalls();
   await t.line([postbackEvent(STAFF, oldData)]);
@@ -551,7 +687,7 @@ test("之後那輪執行失敗 → 不附按鈕，舊的［上線］照樣能按
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "字再大一點")]);
   t.clearCalls();
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=error -->\n沒有完成", iso(T0 + 11 * 60_000)));
+  await t.report(7, "<!-- line-request:status=error -->\n沒有完成", iso(T0 + 11 * 60_000));
   assert.ok(pushes(t.calls, STAFF)[0].body.messages.every((m) => m.type === "text"));
   t.clearCalls();
   await t.line([postbackEvent(STAFF, data)]);
@@ -577,11 +713,11 @@ test("舊的［取消這件］不會因為這個規則復活：只對發出它�
   const t = setup();
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "那個字改大一點")]);
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000));
   const data = pushes(t.calls, STAFF)[0].body.messages[1].template.actions[0].data;
   t.setNow(T0 + 5 * 60_000);
   await t.line([textEvent(STAFF, "首頁")]);
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n哪一段？", iso(T0 + 6 * 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n哪一段？", iso(T0 + 6 * 60_000));
   t.clearCalls();
   await t.line([postbackEvent(STAFF, data)]);
   assert.equal(ghCalls(t.calls, "PATCH", "/issues/7").length, 0);
@@ -591,7 +727,7 @@ test("反問後對方接著回覆 → 那顆［取消這件］就失效", async 
   const t = setup();
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "那個字改大一點")]);
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n哪一頁？", iso(T0 + 60_000));
   const btn = pushes(t.calls, STAFF)[0].body.messages.at(-1).template.actions[0];
   t.setNow(T0 + 5 * 60_000);
   await t.line([textEvent(STAFF, "首頁")]);
@@ -605,7 +741,7 @@ test("［取消這件］只有提出者按得動", async () => {
   const t = setup();
   await t.approve(STAFF);
   await t.line([textEvent(STAFF, "把網頁 icon 放大")]);
-  await t.github("issue_comment", workflowComment(7, "<!-- line-request:status=question -->\n沒辦法", iso(T0 + 60_000)));
+  await t.report(7, "<!-- line-request:status=question -->\n沒辦法", iso(T0 + 60_000));
   const btn = pushes(t.calls, STAFF)[0].body.messages.at(-1).template.actions[0];
   t.clearCalls();
   await t.line([postbackEvent(ADMIN, btn.data)]);
@@ -636,15 +772,13 @@ test("剛收到「改好了」就按［上線］（讀到還沒同步的舊狀�
 });
 
 test("剛收到「要取消嗎」就按改好通知上的［取消這件］（讀到還在改的舊狀態）→ 查 GitHub 回報後照樣取消", async () => {
-  const comments7 = [];
-  const t = setup({ issueComments: { 7: comments7 } });
+  const t = setup();
   await readyRequest(t);
   const btn = pushes(t.calls, STAFF)[0].body.messages[1].template.actions[2];
   assert.equal(btn.label, "取消這件");
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "算了")]);
-  comments7.push({ user: { login: "github-actions[bot]" }, body: cancelBody, created_at: iso(T0 + 11 * 60_000) });
-  await t.github("issue_comment", workflowComment(7, cancelBody, iso(T0 + 11 * 60_000)));
+  await t.report(7, cancelBody, iso(T0 + 11 * 60_000));
   await makeStale(t);
   t.clearCalls();
   await t.line([postbackEvent(STAFF, btn.data)]);
@@ -653,15 +787,13 @@ test("剛收到「要取消嗎」就按改好通知上的［取消這件］（�
 });
 
 test("剛收到反問就按舊的［上線］（讀到還在改的舊狀態）→ 查 GitHub 回報後照樣合併", async () => {
-  const comments7 = [];
-  const t = setup({ issueComments: { 7: comments7 } });
+  const t = setup();
   await readyRequest(t);
   const data = oldApproveData(t);
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "哪裡可以再調？")]);
   const q = "<!-- line-request:status=question -->\n要調哪一段？";
-  comments7.push({ user: { login: "github-actions[bot]" }, body: q, created_at: iso(T0 + 11 * 60_000) });
-  await t.github("issue_comment", workflowComment(7, q, iso(T0 + 11 * 60_000)));
+  await t.report(7, q, iso(T0 + 11 * 60_000));
   await makeStale(t);
   t.clearCalls();
   await t.line([postbackEvent(STAFF, data)]);
@@ -669,13 +801,12 @@ test("剛收到反問就按舊的［上線］（讀到還在改的舊狀態）�
 });
 
 test("讀到還在改、GitHub 上已經有更新的預覽（KV 還沒同步）→ 舊的［上線］失效", async () => {
-  const comments7 = [];
-  const t = setup({ issueComments: { 7: comments7 } });
+  const t = setup();
   await readyRequest(t);
   const data = oldApproveData(t);
   t.setNow(T0 + 10 * 60_000);
   await t.line([textEvent(STAFF, "字再大一點")]);
-  comments7.push({ user: { login: "github-actions[bot]" }, body: readyBody(12, 7, "字放大了"), created_at: iso(T0 + 11 * 60_000) });
+  t.postComment(7, readyBody(12, 7, "字放大了"), iso(T0 + 11 * 60_000)); // 只留言，check_run 還沒到
   t.clearCalls();
   await t.line([postbackEvent(STAFF, data)]);
   assert.equal(merges(t.calls).length, 0);
@@ -704,7 +835,7 @@ test("改版前的件（舊的 KV 鍵、沒有網站欄位）能繼續追加、�
   const moved = await t.env.STATE.get(`req:${SITE.id}:10`, "json");
   assert.equal(moved.site, SITE.id);
 
-  await t.github("issue_comment", workflowComment(10, readyBody(11, 10), iso(T0 + 2 * 60_000)));
+  await t.report(10, readyBody(11, 10), iso(T0 + 2 * 60_000));
   const round = (await t.env.STATE.get(`req:${SITE.id}:10`, "json")).round.id;
   t.clearCalls();
   await t.line([postbackEvent(STAFF, decide("approve", round, 10))]);
@@ -730,40 +861,6 @@ test("直接在 GitHub 合併 PR → 同步狀態並通知提出者", async () =
   assert.equal((await t.env.STATE.get(`req:${SITE.id}:7`, "json")).state, "merged");
   assert.equal(pushes(t.calls, STAFF).length, 1);
   assert.equal(await t.env.STATE.get(`open:${STAFF}`), null);
-});
-
-// ── 排程對帳 ──
-
-test("回報的 webhook 漏接 → 排程去 GitHub 讀留言補送（含舊資料）", async () => {
-  const comments7 = [];
-  const t = setup({ issueComments: { 7: comments7 } });
-  await t.approve(STAFF);
-  await t.line([textEvent(STAFF, "營業時間改成週日公休")]);
-  comments7.push({ user: { login: "github-actions[bot]" }, body: readyBody(12, 7), created_at: iso(T0 + 60_000) });
-  t.clearCalls();
-
-  t.setNow(T0 + 3 * 60_000);
-  await handleScheduled(t.env, t.deps);
-  assert.equal(ghCalls(t.calls, "GET", "/comments").length, 0); // 還不到對帳時間
-
-  t.setNow(T0 + 10 * 60_000);
-  await handleScheduled(t.env, t.deps);
-  assert.equal(pushes(t.calls, STAFF)[0].body.messages[1].template.actions[1].label, "上線");
-  await handleScheduled(t.env, t.deps);
-  assert.equal(pushes(t.calls, STAFF).length, 1); // 不重複
-});
-
-test("排程對帳時忽略上一輪的舊回報", async () => {
-  const comments7 = [];
-  const t = setup({ issueComments: { 7: comments7 } });
-  await readyRequest(t);
-  comments7.push({ user: { login: "github-actions[bot]" }, body: readyBody(12, 7), created_at: iso(T0 + 60_000) });
-  t.setNow(T0 + 10 * 60_000);
-  await t.line([textEvent(STAFF, "字再大一點")]);
-  t.clearCalls();
-  t.setNow(T0 + 20 * 60_000);
-  await handleScheduled(t.env, t.deps);
-  assert.equal(pushes(t.calls).length, 0);
 });
 
 // ── 小工具 ──
