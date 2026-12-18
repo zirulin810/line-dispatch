@@ -68,8 +68,10 @@ export function githubClient(env, fetchImpl = fetch, repo) {
       call("GET", `/issues/${n}/comments?per_page=100&since=${encodeURIComponent(sinceIso)}`),
     comment: (n, body) => call("POST", `/issues/${n}/comments`, { body }),
     closeIssue: (n) => call("PATCH", `/issues/${n}`, { state: "closed", state_reason: "not_planned" }),
+    getPr: (pr) => call("GET", `/pulls/${pr}`),
+    // 內文留空：main 上的 commit 只留標題（網站的 commit 訊息規則）
     mergePr: (pr, title) =>
-      call("PUT", `/pulls/${pr}/merge`, { merge_method: "squash", commit_title: title }),
+      call("PUT", `/pulls/${pr}/merge`, { merge_method: "squash", commit_title: title, commit_message: "" }),
     closePr: (pr) => call("PATCH", `/pulls/${pr}`, { state: "closed" }),
     deleteBranch: (branch) => call("DELETE", `/git/refs/heads/${branch}`),
   };

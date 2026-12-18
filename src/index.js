@@ -250,6 +250,17 @@ async function checkButton(ev, userId, params, env, deps) {
   return { site, issue, req };
 }
 
+// main 上的 commit 標題沿用 PR 標題（網站工作流程已照 commit 規則寫好）；讀不到就退回舊標題，照樣上線
+async function mergeTitle(gh, pr, issue) {
+  try {
+    const res = await gh.getPr(pr);
+    if (res.ok && res.data?.title) return res.data.title;
+  } catch (e) {
+    console.error(`讀 PR #${pr} 失敗：${e.message}`);
+  }
+  return `LINE 修改 #${issue}`;
+}
+
 // 提出者按［上線］
 async function onApprove(ev, userId, params, env, deps) {
   const { line, st } = deps;
@@ -258,7 +269,7 @@ async function onApprove(ev, userId, params, env, deps) {
   const { site, issue, req } = checked;
   const gh = deps.gh(site);
 
-  const res = req.pr ? await gh.mergePr(req.pr, `LINE 修改 #${issue}`) : { ok: false };
+  const res = req.pr ? await gh.mergePr(req.pr, await mergeTitle(gh, req.pr, issue)) : { ok: false };
   if (!res.ok) {
     await line.reply(ev.replyToken, [msg.mergeFailed(issue)]);
     if (!isAdmin(env, userId)) await line.push(env.ADMIN_USER_ID, [msg.mergeFailedForAdmin(req, site)]);

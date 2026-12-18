@@ -47,9 +47,12 @@ export function makeEnv() {
 // 記錄所有對外呼叫，依網址回假資料
 // issueComments：{ issue 編號: 留言陣列 }，測試中途可以直接改（t.issueComments）
 // failComments／throwComments：讀這些 issue 的留言時回 500／直接丟錯（模擬 GitHub API 出錯）
+// prTitles：{ PR 編號: 標題 }，讀 PR（GET /pulls/{pr}）時回傳；沒指定的 PR 回 defaultPrTitle(pr)
+// failPr／throwPr：讀這些 PR 時回 500／直接丟錯
+export const defaultPrTitle = (pr) => `feat: 假的 PR 標題 #${pr}`;
 export function fakeFetch({
   nextIssue = 7, mergeOk = true, closedIssues = [], deletedIssues = [], issueComments = {},
-  failComments = [], throwComments = [],
+  failComments = [], throwComments = [], prTitles = {}, failPr = [], throwPr = [],
 } = {}) {
   const calls = [];
   const impl = async (url, init = {}) => {
@@ -70,6 +73,13 @@ export function fakeFetch({
     const issueGet = method === "GET" && /\/issues\/(\d+)$/.exec(u);
     if (issueGet && deletedIssues.includes(Number(issueGet[1]))) return json({ message: "Not Found" }, 404);
     if (issueGet) return json({ state: closedIssues.includes(Number(issueGet[1])) ? "closed" : "open" });
+    const prGet = method === "GET" && /\/pulls\/(\d+)$/.exec(u);
+    if (prGet && throwPr.includes(Number(prGet[1]))) throw new Error("network down");
+    if (prGet && failPr.includes(Number(prGet[1]))) return json({ message: "Server Error" }, 500);
+    if (prGet) {
+      const n = prGet[1];
+      return json({ number: Number(n), state: "open", title: n in prTitles ? prTitles[n] : defaultPrTitle(Number(n)) });
+    }
     if (u.includes("/merge")) return mergeOk ? json({ merged: true }) : json({ message: "conflict" }, 405);
     return json({});
   };
